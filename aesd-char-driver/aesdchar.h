@@ -8,7 +8,7 @@
 #ifndef AESD_CHAR_DRIVER_AESDCHAR_H_
 #define AESD_CHAR_DRIVER_AESDCHAR_H_
 
-#define AESD_DEBUG 1  //Remove comment on this line to enable debug
+//#define AESD_DEBUG 1  //Remove comment on this line to enable debug
 
 #undef PDEBUG             /* undef it, just in case */
 #ifdef AESD_DEBUG
@@ -23,11 +23,18 @@
 #  define PDEBUG(fmt, args...) /* not debugging: nothing */
 #endif
 
+#include <linux/mutex.h>
+#include "aesd-circular-buffer.h"
+
 struct aesd_dev
 {
-    /**
-     * TODO: Add structure(s) and locks needed to complete assignment requirements
-     */
+    /* The most recent AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED complete commands */
+    struct aesd_circular_buffer buffer;
+    /* A command still waiting for its terminating newline, or NULL */
+    char *pending;
+    size_t pending_size;
+    /* Protects buffer and pending; held for the whole of each read/write */
+    struct mutex lock;
     struct cdev cdev;     /* Char device structure      */
 };
 

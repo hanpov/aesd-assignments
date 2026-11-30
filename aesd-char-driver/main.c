@@ -16,56 +16,143 @@
 #include <linux/printk.h>
 #include <linux/types.h>
 #include <linux/cdev.h>
+#include <linux/device.h>
 #include <linux/fs.h> // file_operations
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/uaccess.h>
 #include "aesdchar.h"
-int aesd_major =   0; // use dynamic major
-int aesd_minor =   0;
+static int aesd_major =   0; // use dynamic major
+static int aesd_minor =   0;
 
-MODULE_AUTHOR("Your Name Here"); /** TODO: fill in your name **/
+MODULE_AUTHOR("Handres Povidaiko");
 MODULE_LICENSE("Dual BSD/GPL");
 
-struct aesd_dev aesd_device;
+static struct aesd_dev aesd_device;
 
-int aesd_open(struct inode *inode, struct file *filp)
+/* Lets udev/devtmpfs create /dev/aesdchar whenever the module is loaded */
+static struct class *aesd_class;
+
+static int aesd_open(struct inode *inode, struct file *filp)
 {
     PDEBUG("open");
-    /**
-     * TODO: handle open
-     */
+    filp->private_data = container_of(inode->i_cdev, struct aesd_dev, cdev);
     return 0;
 }
 
-int aesd_release(struct inode *inode, struct file *filp)
+static int aesd_release(struct inode *inode, struct file *filp)
 {
     PDEBUG("release");
-    /**
-     * TODO: handle release
-     */
     return 0;
 }
 
-ssize_t aesd_read(struct file *filp, char __user *buf, size_t count,
+/*
+ * Return bytes starting at *f_pos, treating the saved commands as one
+ * concatenated stream. Each call returns at most the rest of one command,
+ * and 0 once *f_pos is past the end of the saved data.
+ */
+static ssize_t aesd_read(struct file *filp, char __user *buf, size_t count,
                 loff_t *f_pos)
 {
+    struct aesd_dev *dev = filp->private_data;
+    struct aesd_buffer_entry *entry;
+    size_t entry_offset;
+    size_t n;
     ssize_t retval = 0;
+
     PDEBUG("read %zu bytes with offset %lld",count,*f_pos);
-    /**
-     * TODO: handle read
-     */
+
+    if (*f_pos < 0)
+        return -EINVAL;
+    if (mutex_lock_interruptible(&dev->lock))
+        return -ERESTARTSYS;
+
+    entry = aesd_circular_buffer_find_entry_offset_for_fpos(&dev->buffer,
+                (size_t)*f_pos, &entry_offset);
+    if (entry == NULL)
+        goto out; /* end of data */
+
+    n = min(count, entry->size - entry_offset);
+    if (copy_to_user(buf, entry->buffptr + entry_offset, n)) {
+        retval = -EFAULT;
+        goto out;
+    }
+    *f_pos += n;
+    retval = n;
+
+out:
+    mutex_unlock(&dev->lock);
     return retval;
 }
 
-ssize_t aesd_write(struct file *filp, const char __user *buf, size_t count,
+/* Save one newline-terminated command, freeing the one it displaces */
+static void aesd_add_command(struct aesd_dev *dev, char *cmd, size_t size)
+{
+    struct aesd_buffer_entry entry = { .buffptr = cmd, .size = size };
+    const char *displaced = NULL;
+
+    if (dev->buffer.full)
+        displaced = dev->buffer.entry[dev->buffer.in_offs].buffptr;
+    aesd_circular_buffer_add_entry(&dev->buffer, &entry);
+    kfree(displaced);
+}
+
+/*
+ * Append the written bytes to any unterminated command, then move every
+ * newline-terminated command into the circular buffer. The lock is held for
+ * the whole write, so a write completes before the next one is accepted.
+ */
+static ssize_t aesd_write(struct file *filp, const char __user *buf, size_t count,
                 loff_t *f_pos)
 {
+    struct aesd_dev *dev = filp->private_data;
     ssize_t retval = -ENOMEM;
+    char *data;
+    char *nl;
+
     PDEBUG("write %zu bytes with offset %lld",count,*f_pos);
-    /**
-     * TODO: handle write
-     */
+
+    if (count == 0)
+        return 0;
+    if (mutex_lock_interruptible(&dev->lock))
+        return -ERESTARTSYS;
+
+    data = krealloc(dev->pending, dev->pending_size + count, GFP_KERNEL);
+    if (data == NULL)
+        goto out; /* the old pending data is still intact */
+    dev->pending = data;
+
+    if (copy_from_user(dev->pending + dev->pending_size, buf, count)) {
+        retval = -EFAULT;
+        goto out;
+    }
+    dev->pending_size += count;
+
+    while ((nl = memchr(dev->pending, '\n', dev->pending_size)) != NULL) {
+        size_t cmd_size = nl - dev->pending + 1;
+        size_t rest = dev->pending_size - cmd_size;
+        char *cmd;
+
+        if (rest == 0) {
+            /* The common case: hand the whole pending buffer over */
+            cmd = dev->pending;
+            dev->pending = NULL;
+        } else {
+            cmd = kmemdup(dev->pending, cmd_size, GFP_KERNEL);
+            if (cmd == NULL)
+                goto out;
+            memmove(dev->pending, dev->pending + cmd_size, rest);
+        }
+        dev->pending_size = rest;
+        aesd_add_command(dev, cmd, cmd_size);
+    }
+    retval = count;
+
+out:
+    mutex_unlock(&dev->lock);
     return retval;
 }
-struct file_operations aesd_fops = {
+static const struct file_operations aesd_fops = {
     .owner =    THIS_MODULE,
     .read =     aesd_read,
     .write =    aesd_write,
@@ -89,10 +176,12 @@ static int aesd_setup_cdev(struct aesd_dev *dev)
 
 
 
-int aesd_init_module(void)
+static int __init aesd_init_module(void)
 {
     dev_t dev = 0;
     int result;
+    struct device *device;
+
     result = alloc_chrdev_region(&dev, aesd_minor, 1,
             "aesdchar");
     aesd_major = MAJOR(dev);
@@ -102,28 +191,50 @@ int aesd_init_module(void)
     }
     memset(&aesd_device,0,sizeof(struct aesd_dev));
 
-    /**
-     * TODO: initialize the AESD specific portion of the device
-     */
+    aesd_circular_buffer_init(&aesd_device.buffer);
+    mutex_init(&aesd_device.lock);
 
     result = aesd_setup_cdev(&aesd_device);
+    if (result)
+        goto fail_cdev;
 
-    if( result ) {
-        unregister_chrdev_region(dev, 1);
+    aesd_class = class_create("aesdchar");
+    if (IS_ERR(aesd_class)) {
+        result = PTR_ERR(aesd_class);
+        goto fail_class;
     }
-    return result;
+    device = device_create(aesd_class, NULL, dev, NULL, "aesdchar");
+    if (IS_ERR(device)) {
+        result = PTR_ERR(device);
+        goto fail_device;
+    }
+    return 0;
 
+fail_device:
+    class_destroy(aesd_class);
+fail_class:
+    cdev_del(&aesd_device.cdev);
+fail_cdev:
+    mutex_destroy(&aesd_device.lock);
+    unregister_chrdev_region(dev, 1);
+    return result;
 }
 
-void aesd_cleanup_module(void)
+static void __exit aesd_cleanup_module(void)
 {
     dev_t devno = MKDEV(aesd_major, aesd_minor);
+    struct aesd_buffer_entry *entry;
+    uint8_t index;
 
+    device_destroy(aesd_class, devno);
+    class_destroy(aesd_class);
     cdev_del(&aesd_device.cdev);
 
-    /**
-     * TODO: cleanup AESD specific poritions here as necessary
-     */
+    AESD_CIRCULAR_BUFFER_FOREACH(entry, &aesd_device.buffer, index) {
+        kfree(entry->buffptr);
+    }
+    kfree(aesd_device.pending);
+    mutex_destroy(&aesd_device.lock);
 
     unregister_chrdev_region(devno, 1);
 }
