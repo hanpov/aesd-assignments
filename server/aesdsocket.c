@@ -1,11 +1,18 @@
 /*
- * aesdsocket - multithreaded socket server for AESD assignment 6.
+ * aesdsocket - multithreaded socket server for AESD assignments 6 and 8.
  *
  * Listens on TCP port 9000. Each client connection is served by its own
  * thread: newline-terminated packets are appended to DATA_FILE and, after
  * each packet, the full file contents are sent back to the client.
- * A timer thread appends an RFC 2822 timestamp every 10 seconds.
- * SIGINT/SIGTERM shut down every thread, join them, and remove DATA_FILE.
+ * SIGINT/SIGTERM shut down every thread and join them.
+ *
+ * Built with USE_AESD_CHAR_DEVICE=1 (the default), DATA_FILE is the
+ * /dev/aesdchar driver. The device is opened only while a packet is being
+ * handled, so the driver can be unloaded while aesdsocket runs, and it is
+ * never removed.
+ * Built with USE_AESD_CHAR_DEVICE=0, DATA_FILE is /var/tmp/aesdsocketdata, a
+ * timer thread appends an RFC 2822 timestamp to it every 10 seconds, and the
+ * file is removed on exit.
  *
  * Usage: aesdsocket [-d]   (-d: run as a daemon after binding the port)
  */
@@ -29,8 +36,19 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef USE_AESD_CHAR_DEVICE
+#define USE_AESD_CHAR_DEVICE 1
+#endif
+
 #define PORT          "9000"
+#if USE_AESD_CHAR_DEVICE
+#define DATA_FILE     "/dev/aesdchar"
+/* Never create the node: a missing driver must fail, not make a plain file */
+#define APPEND_FLAGS  (O_WRONLY)
+#else
 #define DATA_FILE     "/var/tmp/aesdsocketdata"
+#define APPEND_FLAGS  (O_CREAT | O_WRONLY | O_APPEND)
+#endif
 #define RECV_CHUNK    1024
 #define SEND_CHUNK    1024
 #define TIMESTAMP_SEC 10
@@ -40,10 +58,12 @@ static volatile sig_atomic_t exit_requested = 0;
 /* Serializes every access to DATA_FILE (packet writes, read-back, timestamps). */
 static pthread_mutex_t file_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+#if !USE_AESD_CHAR_DEVICE
 /* Lets the timer thread sleep but wake immediately on shutdown. */
 static pthread_mutex_t timer_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t timer_cond = PTHREAD_COND_INITIALIZER;
 static bool timer_stop = false;
+#endif
 
 struct conn_thread {
     pthread_t thread;
@@ -104,7 +124,7 @@ static int handle_packet(int client_fd, const char *pkt, size_t len)
 
     pthread_mutex_lock(&file_mutex);
 
-    int fd = open(DATA_FILE, O_CREAT | O_WRONLY | O_APPEND, 0644);
+    int fd = open(DATA_FILE, APPEND_FLAGS, 0644);
     if (fd < 0) {
         syslog(LOG_ERR, "open %s for append: %s", DATA_FILE, strerror(errno));
         rc = -1;
@@ -193,11 +213,18 @@ static void *connection_thread(void *arg)
     }
 
     free(pending);
+    /*
+     * Send FIN now rather than when the main thread reaps this thread after
+     * the next accept(); the fd itself is closed there, so its number cannot
+     * be reused while the main thread may still shutdown() it.
+     */
+    shutdown(ct->client_fd, SHUT_RDWR);
     syslog(LOG_INFO, "Closed connection from %s", ct->client_ip);
     ct->complete = true;
     return NULL;
 }
 
+#if !USE_AESD_CHAR_DEVICE
 /* Append "timestamp:<RFC 2822 time>\n" every TIMESTAMP_SEC until stopped. */
 static void *timestamp_thread(void *arg)
 {
@@ -237,6 +264,7 @@ static void *timestamp_thread(void *arg)
     pthread_mutex_unlock(&timer_mutex);
     return NULL;
 }
+#endif /* !USE_AESD_CHAR_DEVICE */
 
 /* Join and free every thread in the list that has finished. */
 static void reap_completed(struct thread_list *head)
@@ -371,10 +399,12 @@ int main(int argc, char *argv[])
     sigaddset(&block, SIGINT);
     sigaddset(&block, SIGTERM);
 
+    int rc;
+#if !USE_AESD_CHAR_DEVICE
     /* Timer is started here, in the (possibly daemonized) child process. */
     pthread_t timer_tid;
     pthread_sigmask(SIG_BLOCK, &block, &orig);
-    int rc = pthread_create(&timer_tid, NULL, timestamp_thread, NULL);
+    rc = pthread_create(&timer_tid, NULL, timestamp_thread, NULL);
     pthread_sigmask(SIG_SETMASK, &orig, NULL);
     if (rc != 0) {
         syslog(LOG_ERR, "pthread_create timer: %s", strerror(rc));
@@ -382,6 +412,7 @@ int main(int argc, char *argv[])
         closelog();
         return -1;
     }
+#endif
 
     struct thread_list threads;
     SLIST_INIT(&threads);
@@ -438,14 +469,18 @@ int main(int argc, char *argv[])
         free(ct);
     }
 
+#if !USE_AESD_CHAR_DEVICE
     pthread_mutex_lock(&timer_mutex);
     timer_stop = true;
     pthread_cond_signal(&timer_cond);
     pthread_mutex_unlock(&timer_mutex);
     pthread_join(timer_tid, NULL);
+#endif
 
     close(listen_fd);
-    remove(DATA_FILE);
+#if !USE_AESD_CHAR_DEVICE
+    remove(DATA_FILE); /* the device node belongs to the driver: keep it */
+#endif
     closelog();
     return 0;
 }

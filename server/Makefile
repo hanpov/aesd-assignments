@@ -1,6 +1,7 @@
 # Builds aesdsocket natively or with a cross compiler:
 #   make                                   # native gcc
 #   make CROSS_COMPILE=aarch64-none-linux-gnu-
+#   make USE_AESD_CHAR_DEVICE=0            # file backend with timestamps
 # Yocto/Buildroot pass CC, CFLAGS and LDFLAGS through the environment.
 
 ifeq ($(origin CC),default)
@@ -8,6 +9,9 @@ CC = $(CROSS_COMPILE)gcc
 endif
 CFLAGS ?= -g -O0
 CFLAGS += -Wall -Werror
+# 1: use the /dev/aesdchar driver (assignment 8); 0: use /var/tmp/aesdsocketdata
+USE_AESD_CHAR_DEVICE ?= 1
+CFLAGS += -DUSE_AESD_CHAR_DEVICE=$(USE_AESD_CHAR_DEVICE)
 LDFLAGS ?=
 LDLIBS += -pthread
 
