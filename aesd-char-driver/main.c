@@ -147,6 +147,8 @@ static ssize_t aesd_write(struct file *filp, const char __user *buf, size_t coun
         dev->pending_size = rest;
         aesd_add_command(dev, cmd, cmd_size);
     }
+    /* Writes always append, but advance the position like a regular file */
+    *f_pos += count;
     retval = count;
 
 out:
