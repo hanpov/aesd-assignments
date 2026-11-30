@@ -9,7 +9,9 @@
  * Built with USE_AESD_CHAR_DEVICE=1 (the default), DATA_FILE is the
  * /dev/aesdchar driver. The device is opened only while a packet is being
  * handled, so the driver can be unloaded while aesdsocket runs, and it is
- * never removed.
+ * never removed. A packet "AESDCHAR_IOCSEEKTO:X,Y\n" is not written: it seeks
+ * the device to byte Y of saved command X with the AESDCHAR_IOCSEEKTO ioctl
+ * and sends back everything from there to the end.
  * Built with USE_AESD_CHAR_DEVICE=0, DATA_FILE is /var/tmp/aesdsocketdata, a
  * timer thread appends an RFC 2822 timestamp to it every 10 seconds, and the
  * file is removed on exit.
@@ -42,7 +44,9 @@
 
 #define PORT          "9000"
 #if USE_AESD_CHAR_DEVICE
+#include "aesd_ioctl.h"
 #define DATA_FILE     "/dev/aesdchar"
+#define SEEKTO_PREFIX "AESDCHAR_IOCSEEKTO:"
 /* Never create the node: a missing driver must fail, not make a plain file */
 #define APPEND_FLAGS  (O_WRONLY)
 #else
@@ -112,19 +116,80 @@ static int send_all(int fd, const char *buf, size_t len)
     return 0;
 }
 
+/* Send everything from fd's current position to the end to the client. */
+static int send_from_fd(int client_fd, int fd)
+{
+    char buf[SEND_CHUNK];
+    ssize_t n;
+
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        if (send_all(client_fd, buf, (size_t)n) < 0) {
+            syslog(LOG_ERR, "send: %s", strerror(errno));
+            return -1;
+        }
+    }
+    if (n < 0) {
+        syslog(LOG_ERR, "read %s: %s", DATA_FILE, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+#if USE_AESD_CHAR_DEVICE
+/* Parse "AESDCHAR_IOCSEEKTO:X,Y\n"; false for any other packet. */
+static bool parse_seekto(const char *pkt, size_t len, struct aesd_seekto *seekto)
+{
+    const size_t prefix_len = sizeof(SEEKTO_PREFIX) - 1;
+    char buf[64];
+    unsigned int cmd, offset;
+    char end;
+
+    if (len < prefix_len || len >= sizeof(buf) || memcmp(pkt, SEEKTO_PREFIX, prefix_len) != 0)
+        return false;
+    memcpy(buf, pkt, len);
+    buf[len] = '\0';
+    if (sscanf(buf + prefix_len, "%u,%u%c", &cmd, &offset, &end) != 3 || end != '\n')
+        return false;
+    seekto->write_cmd = cmd;
+    seekto->write_cmd_offset = offset;
+    return true;
+}
+#endif
+
 /*
- * Append one packet to DATA_FILE and send the whole file back to the client.
- * Both steps happen under file_mutex so the reply is consistent and packets
+ * Append one packet to DATA_FILE and send the whole file back to the client,
+ * or for a seek command, seek the device and send back from the new position.
+ * Everything happens under file_mutex so the reply is consistent and packets
  * from different threads are never interleaved.
  */
 static int handle_packet(int client_fd, const char *pkt, size_t len)
 {
     int rc = 0;
-    char buf[SEND_CHUNK];
+    int fd = -1;
 
     pthread_mutex_lock(&file_mutex);
 
-    int fd = open(DATA_FILE, APPEND_FLAGS, 0644);
+#if USE_AESD_CHAR_DEVICE
+    struct aesd_seekto seekto;
+    if (parse_seekto(pkt, len, &seekto)) {
+        /* Seek and read back on the same descriptor, so the read starts at
+         * the position the ioctl set */
+        fd = open(DATA_FILE, O_RDONLY);
+        if (fd < 0) {
+            syslog(LOG_ERR, "open %s for seek: %s", DATA_FILE, strerror(errno));
+            rc = -1;
+        } else if (ioctl(fd, AESDCHAR_IOCSEEKTO, &seekto) < 0) {
+            /* Out of range: log it and keep serving the client */
+            syslog(LOG_ERR, "AESDCHAR_IOCSEEKTO %u,%u: %s", seekto.write_cmd,
+                   seekto.write_cmd_offset, strerror(errno));
+        } else {
+            rc = send_from_fd(client_fd, fd);
+        }
+        goto out;
+    }
+#endif
+
+    fd = open(DATA_FILE, APPEND_FLAGS, 0644);
     if (fd < 0) {
         syslog(LOG_ERR, "open %s for append: %s", DATA_FILE, strerror(errno));
         rc = -1;
@@ -135,6 +200,7 @@ static int handle_packet(int client_fd, const char *pkt, size_t len)
         rc = -1;
     }
     close(fd);
+    fd = -1;
     if (rc < 0)
         goto out;
 
@@ -144,21 +210,11 @@ static int handle_packet(int client_fd, const char *pkt, size_t len)
         rc = -1;
         goto out;
     }
-    ssize_t n;
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        if (send_all(client_fd, buf, (size_t)n) < 0) {
-            syslog(LOG_ERR, "send: %s", strerror(errno));
-            rc = -1;
-            break;
-        }
-    }
-    if (n < 0) {
-        syslog(LOG_ERR, "read %s: %s", DATA_FILE, strerror(errno));
-        rc = -1;
-    }
-    close(fd);
+    rc = send_from_fd(client_fd, fd);
 
 out:
+    if (fd >= 0)
+        close(fd);
     pthread_mutex_unlock(&file_mutex);
     return rc;
 }

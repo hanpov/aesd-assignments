@@ -12,6 +12,8 @@ CFLAGS += -Wall -Werror
 # 1: use the /dev/aesdchar driver (assignment 8); 0: use /var/tmp/aesdsocketdata
 USE_AESD_CHAR_DEVICE ?= 1
 CFLAGS += -DUSE_AESD_CHAR_DEVICE=$(USE_AESD_CHAR_DEVICE)
+# aesd_ioctl.h, shared with the driver
+CFLAGS += -I../aesd-char-driver
 LDFLAGS ?=
 LDLIBS += -pthread
 
